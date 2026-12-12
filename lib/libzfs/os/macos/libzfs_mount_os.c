@@ -579,7 +579,17 @@ do_unmount_impl(const char *mntpt, int flags)
 	int rc;
 
 	/*
-	 * Always go through DiskArbitration, and try a plain unmount first
+	 * Nearly always nothing holds the file system, and unmount(2)
+	 * does it without starting a process: diskutil takes about a
+	 * tenth of a second per dataset.  It is never forced here.  If
+	 * it fails, for instance with EBUSY because mds has the Spotlight
+	 * index of the volume open, carry on as before.
+	 */
+	if (unmount(mntpt, 0) == 0)
+		return (0);
+
+	/*
+	 * Go through DiskArbitration, and try a plain unmount first
 	 * even when forcing: it asks mds and other claimants to let go of
 	 * the volume. A forced unmount while mds still has files open can
 	 * leave the unmount waiting forever in vflush().
