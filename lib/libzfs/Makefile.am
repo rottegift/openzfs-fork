@@ -106,6 +106,7 @@ if BUILD_MACOS
 libzfs_la_LIBADD += \
 	libdiskmgt.la
 libzfs_la_LDFLAGS += -lobjc -framework IOKit -framework Foundation -lssl
+libzfs_la_LDFLAGS += -framework DiskArbitration
 endif
 
 pkgconfig_DATA += %D%/libzfs.pc

@@ -47,6 +47,8 @@
 #include <IOKit/IOBSD.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/storage/IOMedia.h>
+#include <DiskArbitration/DiskArbitration.h>
+#include <pthread.h>
 
 /*
  * The default OpenZFS icon. Compare against known values to see if it needs
@@ -421,10 +423,79 @@ zfs_adjust_mount_options(zfs_handle_t *zhp, const char *mntpoint,
  * if (zmount(zhp, zfs_get_name(zhp), mountpoint, MS_OPTIONSTR | flags,
  * MNTTYPE_ZFS, NULL, 0, mntopts, sizeof (mntopts)) != 0) {
  */
+/*
+ * A mount on a proxy disk (com.apple.devdisk) gives diskarbitrationd a
+ * disk to probe and a mount to record.  It probes one disk at a time,
+ * and does not handle a request for a disk before that disk has
+ * appeared.  If hundreds of such mounts are made at once, as zfs mount -a
+ * and zpool import do, its request list grows to tens of thousands and it
+ * is busy for many minutes.  So these mounts are made one at a time
+ * (zfs_devdisk_mount_lock), and after each one we wait until Disk
+ * Arbitration knows the volume, which takes some tens of milliseconds.
+ *
+ * Polled every half millisecond, for at most three seconds.  If it ever
+ * runs into that limit (diskarbitrationd may not be running, as early in
+ * boot), this process stops waiting.  ZFS_MOUNT_NO_DA_WAIT in the
+ * environment turns the wait off.
+ */
+static pthread_mutex_t zfs_devdisk_mount_lock = PTHREAD_MUTEX_INITIALIZER;
+static DASessionRef zfs_da_session = NULL;
+static boolean_t zfs_da_wait_off = B_FALSE;
+
+#define	ZFS_DA_WAIT_POLL_US	500
+#define	ZFS_DA_WAIT_POLLS	6000
+
+/* Call with zfs_devdisk_mount_lock held. */
+static void
+zfs_mount_wait_diskarbitration(const char *mntpt)
+{
+	CFURLRef url;
+	boolean_t known = B_FALSE;
+
+	if (zfs_da_wait_off)
+		return;
+	if (zfs_da_session == NULL) {
+		if (getenv("ZFS_MOUNT_NO_DA_WAIT") == NULL)
+			zfs_da_session = DASessionCreate(kCFAllocatorDefault);
+		if (zfs_da_session == NULL) {
+			zfs_da_wait_off = B_TRUE;
+			return;
+		}
+	}
+
+	url = CFURLCreateFromFileSystemRepresentation(kCFAllocatorDefault,
+	    (const UInt8 *)mntpt, strlen(mntpt), true);
+	if (url == NULL)
+		return;
+
+	for (int n = 0; n < ZFS_DA_WAIT_POLLS && !known; n++) {
+		DADiskRef disk = DADiskCreateFromVolumePath(
+		    kCFAllocatorDefault, zfs_da_session, url);
+
+		if (disk != NULL) {
+			CFDictionaryRef desc = DADiskCopyDescription(disk);
+
+			if (desc != NULL) {
+				known = CFDictionaryContainsKey(desc,
+				    kDADiskDescriptionVolumePathKey);
+				CFRelease(desc);
+			}
+			CFRelease(disk);
+		}
+		if (!known)
+			usleep(ZFS_DA_WAIT_POLL_US);
+	}
+	CFRelease(url);
+
+	if (!known)
+		zfs_da_wait_off = B_TRUE;
+}
+
 int
 do_mount(zfs_handle_t *zhp, const char *dir, const char *optptr, int mflag)
 {
 	int rv;
+	boolean_t proxy = B_FALSE;
 	const char *spec = zfs_get_name(zhp);
 	const char *fstype = MNTTYPE_ZFS;
 	struct zfs_mount_args mnt_args;
@@ -472,6 +543,10 @@ do_mount(zfs_handle_t *zhp, const char *dir, const char *optptr, int mflag)
 		if ((devdisk == ZFS_DEVDISK_ON) ||
 		    ((devdisk == ZFS_DEVDISK_POOLONLY) &&
 		    ispool)) {
+
+			/* From the new disk to the wait, see above. */
+			proxy = B_TRUE;
+			(void) pthread_mutex_lock(&zfs_devdisk_mount_lock);
 
 			strlcpy(zc.zc_name, zhp->zfs_name, sizeof (zc.zc_name));
 
@@ -551,11 +626,15 @@ do_mount(zfs_handle_t *zhp, const char *dir, const char *optptr, int mflag)
 
 	/* Check if we need to create/update icon */
 	if (rv == 0) {
+		if (proxy && !(mflag & MNT_UPDATE))
+			zfs_mount_wait_diskarbitration(rpath ? rpath : dir);
 		if (!zfs_mount_has_snapshot(zhp))
 			zfs_mount_seticon(dir);
 	} else {
 		rv = errno;
 	}
+	if (proxy)
+		(void) pthread_mutex_unlock(&zfs_devdisk_mount_lock);
 
 	/* 1.9.4 did not have projectquotas, check if user should upgrade */
 	if (rv == EIO)
